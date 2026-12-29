@@ -1,6 +1,8 @@
 from django.urls import path, include
 from rest_framework.routers import DefaultRouter
 
+from .owner_pin import owner_pin_view
+
 from .views import (
     health_check,
     register_view,
@@ -30,6 +32,7 @@ urlpatterns = [
     path('auth/google/', google_auth_view, name='google-auth'),
     path('auth/send-otp/', send_email_otp, name='send-otp'),
     path('auth/verify-otp/', verify_email_otp, name='verify-otp'),
+    path('owner-pin/', owner_pin_view, name='owner-pin'),
     path('onboarding/', CompleteOnboardingView.as_view(), name='complete-onboarding'),
     path('analytics/economics/', business_analytics_view, name='business-economics'),
     path('ai/chat/', gemini_ai_assistant_view, name='ai-chat'),

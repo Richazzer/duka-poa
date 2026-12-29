@@ -7,8 +7,20 @@ import dj_database_url
 load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-SECRET_KEY = 'django-insecure-duka-pooa-pos-production-key'
-DEBUG = False
+from django.core.exceptions import ImproperlyConfigured
+from django.core.management.utils import get_random_secret_key
+
+DEBUG = os.environ.get('DJANGO_DEBUG', '').lower() in ('1', 'true', 'yes')
+
+# The secret key signs every login token. It must come from the environment
+# (Render: Environment > DJANGO_SECRET_KEY) and never be committed.
+SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY', '')
+if not SECRET_KEY:
+    if DEBUG:
+        # Local development only: a fresh random key each run.
+        SECRET_KEY = get_random_secret_key()
+    else:
+        raise ImproperlyConfigured('Set the DJANGO_SECRET_KEY environment variable.')
 ALLOWED_HOSTS = ['localhost', '127.0.0.1', '.onrender.com', '*']
 
 # Add allauth & rest_framework installed apps
@@ -64,9 +76,9 @@ EMAIL_HOST = 'smtp.gmail.com'
 EMAIL_PORT = 587
 EMAIL_USE_TLS = True
 EMAIL_TIMEOUT = 5  # Aborts if Gmail takes more than 5 seconds
-EMAIL_HOST_USER = 'richazzerjoseph366@gmail.com'
-EMAIL_HOST_PASSWORD = os.environ.get('EMAIL_HOST_PASSWORD', 'mezz fzfs wtho pncp')
-DEFAULT_FROM_EMAIL = 'Duka Pooa POS <richazzerjoseph366@gmail.com>'
+EMAIL_HOST_USER = os.environ.get('EMAIL_HOST_USER', '')
+EMAIL_HOST_PASSWORD = os.environ.get('EMAIL_HOST_PASSWORD', '')
+DEFAULT_FROM_EMAIL = os.environ.get('DEFAULT_FROM_EMAIL', f'Duka Pooa POS <{EMAIL_HOST_USER}>')
 
 
 MIDDLEWARE = [
@@ -191,6 +203,9 @@ JAZZMIN_SETTINGS = {
 
 
 GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY', '')
+
+# Google sign-in: ID tokens must be issued for this OAuth client id.
+GOOGLE_CLIENT_ID = os.environ.get('GOOGLE_CLIENT_ID', '3866193659-kbnb8e6nql6us4rknn0f1gaicj3b5f5d.apps.googleusercontent.com')
 GEMINI_MODEL = os.environ.get('GEMINI_MODEL', 'gemini-2.5-flash')
 
 

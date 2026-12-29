@@ -12,6 +12,11 @@ class BusinessProfile(models.Model):
     is_onboarded = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
 
+    # Owner PIN: only a salted hash is stored, checked on the server.
+    owner_pin_hash = models.CharField(max_length=128, blank=True, default='')
+    pin_failed_attempts = models.PositiveSmallIntegerField(default=0)
+    pin_locked_until = models.DateTimeField(blank=True, null=True)
+
     def __str__(self):
         return self.business_name or str(self.user)
 
@@ -43,6 +48,7 @@ class Product(models.Model):
 class Sale(models.Model):
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='sales', null=True, blank=True)
     total_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    discount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     payment_method = models.CharField(max_length=50, default='Cash')
     customer_name = models.CharField(max_length=255, blank=True, null=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -86,4 +92,5 @@ class CustomerDebtSerializer(serializers.ModelSerializer):
 class BusinessOnboardingSerializer(serializers.ModelSerializer):
     class Meta:
         model = BusinessProfile
-        fields = '__all__'
+        fields = ('id', 'user', 'business_name', 'business_type', 'goals', 'is_onboarded', 'created_at')
+        read_only_fields = ('user', 'is_onboarded', 'created_at')

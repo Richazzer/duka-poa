@@ -1,4 +1,5 @@
 
+import math
 import os
 import json
 import logging
@@ -18,6 +19,10 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.authentication import JWTAuthentication
+from django.db import transaction
+from google.oauth2 import id_token as google_id_token
+from google.auth.transport import requests as google_requests
+from .owner_pin import require_owner_pin
 from .models import CustomerDebt, CustomerDebtSerializer
 from .models import (
     CustomerDebt, Product, Sale, BusinessProfile,
@@ -41,6 +46,21 @@ def safe_num(val, default=0.0):
         return float(val)
     except (ValueError, TypeError):
         return default
+
+def _whole_number(val):
+    """Return val as an int if it is a whole number (e.g. 3 or "3"), else None."""
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    try:
+        num = float(val)
+    except (ValueError, TypeError):
+        return None
+    if not math.isfinite(num) or num != int(num):
+        return None
+    return int(num)
+
 
 def _auth_payload(user, message):
     profile, _ = BusinessProfile.objects.get_or_create(user=user)
@@ -99,11 +119,9 @@ def login_view(request):
     if not user:
         return Response({'error': 'Akaunti hii haipo. Tafadhali jisajili kwanza.'}, status=status.HTTP_400_BAD_REQUEST)
 
-    if not user.has_usable_password():
-        user.set_password(password)
-        user.save(update_fields=['password'])
-
-    if not user.check_password(password):
+    # Accounts made with Google sign-in have no password. Never let the login
+    # form set one: that would let anyone who knows the email take the account.
+    if not user.has_usable_password() or not user.check_password(password):
         return Response({'error': 'Nenosiri au barua pepe si sahihi.'}, status=status.HTTP_400_BAD_REQUEST)
 
     return Response(_auth_payload(user, 'Umeingia kwa mafanikio!'), status=status.HTTP_200_OK)
@@ -118,11 +136,18 @@ def google_auth_view(request):
         return Response({'error': 'Token ya Google inahitajika.'}, status=status.HTTP_400_BAD_REQUEST)
 
     try:
-        url = f"https://oauth2.googleapis.com/tokeninfo?id_token={credential}"
-        req = urllib.request.Request(url)
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            data = json.loads(resp.read().decode('utf-8'))
+        # Checks Google's signature, expiry, issuer, and that the token was
+        # issued for Duka Poa's own client id (not some other app's).
+        data = google_id_token.verify_oauth2_token(
+            str(credential), google_requests.Request(), settings.GOOGLE_CLIENT_ID
+        )
+    except ValueError:
+        return Response({'error': 'Token ya Google si sahihi.'}, status=status.HTTP_400_BAD_REQUEST)
 
+    if not data.get('email_verified'):
+        return Response({'error': 'Barua pepe ya Google haijathibitishwa.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
         email = (data.get('email') or '').strip().lower()
         if not email:
             return Response({'error': 'Barua pepe haijapatikana kutoka Google.'}, status=status.HTTP_400_BAD_REQUEST)
@@ -360,6 +385,10 @@ class ProductViewSet(viewsets.ModelViewSet):
         return Product.objects.filter(user=self.request.user).order_by('-id')
 
     def create(self, request, *args, **kwargs):
+        blocked = require_owner_pin(request)
+        if blocked is not None:
+            return blocked
+
         name = str(request.data.get('name', '')).strip()
         category = str(request.data.get('category', 'Duka')).strip() or 'Duka'
         price = safe_num(request.data.get('price') or request.data.get('selling_price') or 0)
@@ -367,6 +396,8 @@ class ProductViewSet(viewsets.ModelViewSet):
 
         if not name:
             return Response({'error': 'Jina la bidhaa linahitajika.'}, status=status.HTTP_400_BAD_REQUEST)
+        if price < 0 or stock < 0:
+            return Response({'error': 'Bei na stock haviwezi kuwa chini ya sifuri.'}, status=status.HTTP_400_BAD_REQUEST)
 
         prod = Product.objects.create(
             user=request.user,
@@ -384,45 +415,99 @@ class ProductViewSet(viewsets.ModelViewSet):
             'stock': int(getattr(prod, 'stock', stock)),
         }, status=status.HTTP_201_CREATED)
 
+    def update(self, request, *args, **kwargs):
+        blocked = require_owner_pin(request)
+        if blocked is not None:
+            return blocked
+        return super().update(request, *args, **kwargs)
+
+    def destroy(self, request, *args, **kwargs):
+        blocked = require_owner_pin(request)
+        if blocked is not None:
+            return blocked
+        return super().destroy(request, *args, **kwargs)
+
 
 class SaleViewSet(viewsets.ModelViewSet):
     queryset = Sale.objects.none()
     serializer_class = SaleSerializer
     permission_classes = [IsAuthenticated]
+    # A recorded sale can be voided (with the owner PIN) but not edited.
+    http_method_names = ['get', 'post', 'delete', 'head', 'options']
 
     def get_queryset(self):
         return Sale.objects.filter(user=self.request.user).order_by('-id')
 
     def create(self, request, *args, **kwargs):
-        total = safe_num(request.data.get('total_amount') or request.data.get('amount') or 0)
-        method = request.data.get('payment_method', 'Cash')
-        customer = request.data.get('customer_name', 'Mteja wa Kawaida')
-        items = request.data.get('items', [])
-        sale = Sale.objects.create(
-            user=request.user,
-            total_amount=total,
-            payment_method=method,
-            customer_name=customer,
-        )
+        method = str(request.data.get('payment_method') or 'Cash')[:50]
+        customer = str(request.data.get('customer_name') or 'Mteja wa Kawaida')[:255]
+        items = request.data.get('items') or []
+        if not isinstance(items, list) or not items:
+            return Response({'error': 'Ongeza bidhaa angalau moja.'}, status=status.HTTP_400_BAD_REQUEST)
 
+        # Quantities per product. The price always comes from the database,
+        # never from the browser.
+        wanted = defaultdict(int)
         for it in items:
-            p_id = it.get('id') or it.get('product_id')
-            qty = int(safe_num(it.get('quantity', it.get('qty', 1))))
-            if p_id:
-                try:
-                    Product.objects.filter(pk=p_id, user=request.user).update(stock=F('stock') - qty)
-                except Exception:
-                    pass
+            if not isinstance(it, dict):
+                return Response({'error': 'Bidhaa si sahihi.'}, status=status.HTTP_400_BAD_REQUEST)
+            p_id = _whole_number(it.get('id') or it.get('product_id'))
+            qty = _whole_number(it.get('quantity', it.get('qty', 1)))
+            if p_id is None or qty is None or qty < 1:
+                return Response({'error': 'Kila bidhaa lazima iwe na idadi ya 1 au zaidi.'}, status=status.HTTP_400_BAD_REQUEST)
+            wanted[str(p_id)] += qty
+
+        discount_num = safe_num(request.data.get('discount'), default=0)
+        if not math.isfinite(discount_num):
+            return Response({'error': 'Punguzo si sahihi.'}, status=status.HTTP_400_BAD_REQUEST)
+        discount = Decimal(str(round(discount_num, 2)))
+        if discount < 0:
+            return Response({'error': 'Punguzo haliwezi kuwa chini ya sifuri.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Discounts and credit sales need the owner PIN.
+        if discount > 0 or method == 'Deni':
+            blocked = require_owner_pin(request)
+            if blocked is not None:
+                return blocked
+
+        with transaction.atomic():
+            products = {
+                str(p.pk): p
+                for p in Product.objects.select_for_update().filter(user=request.user, pk__in=list(wanted))
+            }
+            missing = [pid for pid in wanted if pid not in products]
+            if missing:
+                return Response({'error': 'Baadhi ya bidhaa hazipatikani. Onyesha upya orodha ya bidhaa.'}, status=status.HTTP_400_BAD_REQUEST)
+
+            subtotal = sum((products[pid].price * qty for pid, qty in wanted.items()), Decimal('0'))
+            if discount > subtotal:
+                return Response({'error': 'Punguzo haliwezi kuzidi jumla ya mauzo.'}, status=status.HTTP_400_BAD_REQUEST)
+            total = subtotal - discount
+
+            sale = Sale.objects.create(
+                user=request.user,
+                total_amount=total,
+                discount=discount,
+                payment_method=method,
+                customer_name=customer,
+            )
+            for pid, qty in wanted.items():
+                Product.objects.filter(pk=products[pid].pk, user=request.user).update(stock=F('stock') - qty)
 
         return Response({
             'id': sale.id,
+            'subtotal': float(subtotal),
+            'discount': float(discount),
             'total_amount': float(total),
             'payment_method': method,
             'customer_name': customer,
         }, status=status.HTTP_201_CREATED)
 
-
-
+    def destroy(self, request, *args, **kwargs):
+        blocked = require_owner_pin(request)
+        if blocked is not None:
+            return blocked
+        return super().destroy(request, *args, **kwargs)
 
 
 class CustomerDebtViewSet(viewsets.ModelViewSet):

@@ -8,12 +8,22 @@ class ProductSerializer(serializers.ModelSerializer):
         fields = '__all__'
         read_only_fields = ('user',)
 
+    def validate_price(self, value):
+        if value < 0:
+            raise serializers.ValidationError('Bei haiwezi kuwa chini ya sifuri.')
+        return value
+
+    def validate_stock(self, value):
+        if value < 0:
+            raise serializers.ValidationError('Stock haiwezi kuwa chini ya sifuri.')
+        return value
+
 
 class SaleSerializer(serializers.ModelSerializer):
     class Meta:
         model = Sale
         fields = '__all__'
-        read_only_fields = ('user',)
+        read_only_fields = ('user', 'total_amount', 'discount')
 
 
 class CustomerDebtSerializer(serializers.ModelSerializer):
@@ -24,7 +34,9 @@ class CustomerDebtSerializer(serializers.ModelSerializer):
 
 
 class BusinessOnboardingSerializer(serializers.ModelSerializer):
+    # Explicit fields so the owner PIN hash and lockout state are never
+    # returned or writable through onboarding.
     class Meta:
         model = BusinessProfile
-        fields = '__all__'
-        read_only_fields = ('user',)
+        fields = ('id', 'user', 'business_name', 'business_type', 'goals', 'is_onboarded', 'created_at')
+        read_only_fields = ('user', 'is_onboarded', 'created_at')
